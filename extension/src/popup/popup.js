@@ -21,7 +21,7 @@ function startComparison() {
   const status = document.getElementById("status");
   const results = document.getElementById("results");
 
-  status.textContent = "Haetaan muita tarjouksia...";
+  status.textContent = "Haetaan hintoja...";
   results.innerHTML = "";
 
   chrome.runtime.sendMessage({ type: "COMPARE_CURRENT_TAB" }, (response) => {
@@ -45,14 +45,14 @@ function renderResults(data) {
   const matches = data.matches || [];
 
   if (matches.length === 0) {
-    status.textContent = "Muita tarjouksia ei löytynyt";
+    status.textContent = "Hintavertailua ei löytynyt";
     results.innerHTML = `<div class="empty">${buildEmptyMessage(data.hintaSearch)}</div>`;
     return;
   }
 
   status.innerHTML = `
     <span class="deal-icon">$</span>
-    Muita tarjouksia löytyi
+    Hintavertailu löytyi
   `;
 
   results.innerHTML = matches.map(renderMatchCard).join("");
@@ -76,6 +76,9 @@ function renderResults(data) {
 function renderMatchCard(match, index) {
   const logoUrl = "https://www.google.com/s2/favicons?domain=hinta.fi&sz=64";
   const storeName = escapeHtml(match.displayStore || "Hinta.fi");
+  const priceText = match.price === null || match.price === undefined
+    ? "Avaa vertailu"
+    : `Halvin hinta ${formatPrice(match.price, match.currency)}`;
 
   return `
     <div class="result-card clickable-offer" data-index="${index}">
@@ -86,8 +89,8 @@ function renderMatchCard(match, index) {
 
         <div class="result-center">
           <div class="product-title">${escapeHtml(match.title)}</div>
-          <div class="store-name">${storeName} hintavertailu</div>
-          <div class="price">${formatPrice(match.price, match.currency)}</div>
+          <div class="store-name">${storeName}</div>
+          <div class="price">${priceText}</div>
         </div>
 
         <div class="result-right">
@@ -128,7 +131,7 @@ function buildEmptyMessage(hintaSearch) {
     return "Nykyiseltä tuotesivulta ei saatu tehtyä hakua.";
   }
 
-  return "Muita tarjouksia ei löytynyt tälle tuotteelle.";
+  return "Hintavertailua ei löytynyt tälle tuotteelle.";
 }
 
 function escapeHtml(value) {

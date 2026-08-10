@@ -1,22 +1,10 @@
 const cheerio = require("cheerio");
-const { calculateTotal, roundMoney } = require("./money");
 
 const HINTA_BASE_URL = "https://hinta.fi";
 const DEFAULT_TIMEOUT_MS = 12000;
-const DEFAULT_MAX_RESULTS = 12;
-
-const STORE_ALIASES = {
-  "gigantti": "gigantti.fi",
-  "power.fi": "power.fi",
-  "verkkokauppa.com": "verkkokauppa.com",
-  "jimm's pc-store": "jimms.fi",
-  "jimms": "jimms.fi",
-  "jimms.fi": "jimms.fi",
-};
 
 async function searchHintaOffers(query, options = {}) {
   const timeoutMs = toPositiveInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS);
-  const maxResults = toPositiveInteger(options.maxResults, DEFAULT_MAX_RESULTS);
   const searches = buildHintaSearchQueries(query);
   const diagnostic = {
     source: "hinta.fi",
@@ -37,22 +25,22 @@ async function searchHintaOffers(query, options = {}) {
   for (const search of searches) {
     try {
       diagnostic.searchPagesChecked += 1;
-      const productUrl = await findBestProductUrl(search, query, timeoutMs);
-      if (!productUrl) {
+      const product = await findBestProduct(search, query, timeoutMs);
+      if (!product) {
         continue;
       }
 
-      diagnostic.productUrl = productUrl;
-      diagnostic.productPagesChecked += 1;
-      const offers = await scrapeHintaProductOffers(productUrl, query, {
-        timeoutMs,
-        maxResults,
-      });
-      diagnostic.offersFound = offers.length;
-
-      if (offers.length) {
-        return { offers: [summarizeHintaOffers(offers, productUrl)], diagnostic };
+      diagnostic.productUrl = product.url;
+      let summary = {};
+      try {
+        summary = await scrapeHintaProductSummary(product.url, timeoutMs);
+        diagnostic.productPagesChecked += 1;
+      } catch (error) {
+        diagnostic.failures.push(`${product.url}: ${error.message}`);
       }
+
+      diagnostic.offersFound = 1;
+      return { offers: [buildHintaComparisonMatch(product, query, summary)], diagnostic };
     } catch (error) {
       diagnostic.failures.push(`${search.value}: ${error.message}`);
     }
@@ -65,7 +53,7 @@ async function searchHintaOffers(query, options = {}) {
   return { offers: [], diagnostic };
 }
 
-async function findBestProductUrl(search, query, timeoutMs) {
+async function findBestProduct(search, query, timeoutMs) {
   const html = await fetchText(
     `${HINTA_BASE_URL}/haku?q=${encodeURIComponent(search.value)}`,
     timeoutMs
@@ -77,7 +65,7 @@ async function findBestProductUrl(search, query, timeoutMs) {
   }
 
   if (search.type === "identifier") {
-    return candidates[0].url;
+    return candidates[0];
   }
 
   return candidates
@@ -86,7 +74,7 @@ async function findBestProductUrl(search, query, timeoutMs) {
       score: scoreProductCandidate(candidate, query),
     }))
     .filter((candidate) => candidate.score > 0)
-    .sort((a, b) => b.score - a.score || a.index - b.index)[0]?.url || "";
+    .sort((a, b) => b.score - a.score || a.index - b.index)[0] || null;
 }
 
 function parseSearchResults(html) {
@@ -124,94 +112,58 @@ function parseSearchResults(html) {
   return candidates;
 }
 
-async function scrapeHintaProductOffers(productUrl, query, options) {
-  const html = await fetchText(productUrl, options.timeoutMs);
+async function scrapeHintaProductSummary(productUrl, timeoutMs) {
+  const html = await fetchText(productUrl, timeoutMs);
   const $ = cheerio.load(html);
-  const hintaProductTitle = cleanText($("h1").first().text());
-  const offers = [];
 
-  $("tr").each((_, row) => {
-    const storeCell = $(row).find(".hv--store").first();
-    const productCell = $(row).find(".hv--product").first();
-    const priceCell = $(row).find(".hv--price").first();
-    const totalCell = $(row).find(".hv--price-total").first();
+  const summary = {
+    title: cleanText($("h1").first().text()),
+    lowestPrice: null,
+    lowestDeliveredPrice: null,
+  };
 
-    if (!storeCell.length || !productCell.length || !priceCell.length) {
+  $(".hv-prh-box").each((_, box) => {
+    const label = cleanText($(box).find(".hv-prh-box-h").first().text()).toLowerCase();
+    const price = parseMoney($(box).find(".hv-prh_price").first().text());
+
+    if (price === null) {
       return;
     }
 
-    const storeName =
-      cleanText(storeCell.find(".hv-visual-hide").first().text()) ||
-      cleanStoreNameFromTitle(storeCell.find("a[title]").first().attr("title"));
-    const title = cleanText(productCell.text());
-    const price = parseMoney(priceCell.text());
-    const total = parseMoney(totalCell.text());
-    const deliveryTime = cleanText($(row).find(".hv--delivery-time").first().text());
-    const country =
-      cleanText($(row).find(".hv--dispatch .hv-visual-hide").first().text()) ||
-      cleanDispatchCountry($(row).find(".hv--dispatch [title]").first().attr("title"));
-    const href = $(row)
-      .find("a[href]")
-      .toArray()
-      .map((element) => $(element).attr("href"))
-      .find((value) => /kauppaan\.php/.test(value || ""));
-
-    if (!storeName || !title || price === null) {
-      return;
+    if (label === "halvin hinta") {
+      summary.lowestPrice = price;
     }
 
-    const resolvedTotal = total === null ? calculateTotal(price, 0) : total;
-    const shipping = roundMoney(Math.max(0, resolvedTotal - price));
-
-    offers.push({
-      id: null,
-      store: normalizeStoreName(storeName),
-      displayStore: storeName,
-      title,
-      price,
-      shipping,
-      total: resolvedTotal,
-      currency: query.currency || "EUR",
-      url: productUrl,
-      hintaShopUrl: href ? normalizeHintaUrl(href) : "",
-      brand: query.brand || "",
-      model: query.model || "",
-      sku: "",
-      ean: query.ean || "",
-      mpn: query.mpn || "",
-      fetched_at: new Date().toISOString(),
-      matchScore: 95,
-      matchReason: `Hinta.fi product group: ${hintaProductTitle}`,
-      source: "hinta.fi",
-      deliveryTime,
-      country,
-      hintaProductUrl: productUrl,
-    });
+    if (label === "halvin toimitettuna") {
+      summary.lowestDeliveredPrice = price;
+    }
   });
 
-  return offers
-    .filter((offer) => !query.store || offer.store !== query.store)
-    .sort((a, b) => a.total - b.total)
-    .slice(0, options.maxResults);
+  return summary;
 }
 
-function summarizeHintaOffers(offers, productUrl) {
-  const sorted = [...offers].sort((a, b) => a.total - b.total);
-  const cheapest = sorted[0];
-  const storeNames = sorted
-    .slice(0, 3)
-    .map((offer) => offer.displayStore || offer.store)
-    .join(", ");
+function buildHintaComparisonMatch(product, query, summary = {}) {
+  const price = summary.lowestPrice ?? null;
+  const total = summary.lowestDeliveredPrice ?? price;
 
   return {
-    ...cheapest,
+    id: null,
     store: "hinta.fi",
     displayStore: "Hinta.fi",
-    title: `Hintavertailu: ${cheapest.matchReason.replace(/^Hinta\.fi product group:\s*/, "")}`,
-    url: productUrl,
-    hintaProductUrl: productUrl,
+    title: `Hintavertailu: ${summary.title || product.title || query.title}`,
+    price,
+    shipping: null,
+    total,
+    currency: query.currency || "EUR",
+    url: product.url,
+    fetched_at: new Date().toISOString(),
+    matchScore: product.score || 100,
+    matchReason: price === null
+      ? "Hinta.fi comparison page"
+      : "Hinta.fi cheapest price",
+    source: "hinta.fi",
+    hintaProductUrl: product.url,
     hintaShopUrl: "",
-    matchReason: `Hinta.fi product page, ${offers.length} offer(s). Cheapest: ${storeNames}`,
   };
 }
 
@@ -258,14 +210,20 @@ function scoreProductCandidate(candidate, query) {
     }
   }
 
+  score += scoreUnwantedProductTypes(candidateTokens, queryTokens);
+
   const queryModels = queryTokens.filter(isImportantToken);
   const candidateModels = candidateTokens.filter(isImportantToken);
   if (queryModels.length && candidateModels.length) {
-    const hasConflict = queryModels.some((token) => !candidateModels.includes(token));
+    const hasConflict = queryModels
+      .filter(isProductFamilyToken)
+      .some((token) => !candidateModels.includes(token));
     if (hasConflict) {
       score -= 12;
     }
   }
+
+  score += scoreModelModifiers(candidateTokens, queryTokens);
 
   return score;
 }
@@ -275,6 +233,7 @@ function tokenize(value) {
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
+    .replace(/\+/g, " plus ")
     .replace(/\b(\d+)\s+([a-z]+)\b/g, "$1$2")
     .replace(/[^a-z0-9]+/g, " ")
     .split(" ")
@@ -283,20 +242,58 @@ function tokenize(value) {
 }
 
 function isImportantToken(token) {
-  return /\d/.test(token) || /^(?:ii|iii|iv|v|vi|vii|viii|ix|x)$/i.test(token);
+  return /\d/.test(token) || /^(?:plus|ultra|pro|max|mini|ii|iii|iv|v|vi|vii|viii|ix|x)$/i.test(token);
 }
 
-function normalizeStoreName(value) {
-  const normalized = cleanText(value).toLowerCase();
-  return STORE_ALIASES[normalized] || normalized;
+function isProductFamilyToken(token) {
+  if (token === "5g" || /^\d+(?:gb|tb|mb)$/.test(token)) {
+    return false;
+  }
+
+  return /[a-z]/.test(token) && (/\d/.test(token) || isModelModifier(token));
 }
 
-function cleanStoreNameFromTitle(value) {
-  return cleanText(value).replace(/^Siirry kauppaan:\s*/i, "");
+function scoreModelModifiers(candidateTokens, queryTokens) {
+  let score = 0;
+  const candidateModifiers = candidateTokens.filter(isModelModifier);
+  const queryModifiers = queryTokens.filter(isModelModifier);
+
+  for (const modifier of queryModifiers) {
+    if (!candidateModifiers.includes(modifier)) {
+      score -= 20;
+    }
+  }
+
+  for (const modifier of candidateModifiers) {
+    if (!queryModifiers.includes(modifier)) {
+      score -= 8;
+    }
+  }
+
+  return score;
 }
 
-function cleanDispatchCountry(value) {
-  return cleanText(value).replace(/^Lähetysmaa:\s*/i, "");
+function scoreUnwantedProductTypes(candidateTokens, queryTokens) {
+  let score = 0;
+  const unwantedGroups = [
+    ["case", "cover", "kuori", "suojakuori", "panzerglass", "screen", "protector", "lasi"],
+    ["preowned", "refurbished", "kunnostettu", "kaytetty"],
+  ];
+
+  for (const group of unwantedGroups) {
+    const candidateHasGroup = group.some((token) => candidateTokens.includes(token));
+    const queryHasGroup = group.some((token) => queryTokens.includes(token));
+
+    if (candidateHasGroup && !queryHasGroup) {
+      score -= 18;
+    }
+  }
+
+  return score;
+}
+
+function isModelModifier(token) {
+  return /^(?:plus|ultra|pro|max|mini)$/i.test(token);
 }
 
 function normalizeHintaUrl(value) {
