@@ -303,7 +303,7 @@ function extractJsonLdProduct() {
         ean: product.gtin13 || product.gtin12 || product.gtin14 || product.gtin || ""
       };
     } catch (error) {
-      // Ignore malformed JSON-LD blocks.
+     
     }
   }
 
